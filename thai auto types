@@ -1,0 +1,1326 @@
+-- thai letter game · auto answer
+-- Reads round state from ReplicatedStorage.Remotes.Match, ranks a Thai wordlist
+-- against the round tiles, and submits candidates through Remotes.MatchInput.
+-- Uses Remotes.Request("check", word) as a free dictionary probe so only words
+-- the server actually knows get spent on the 4/s submit budget.
+--
+-- UI: Rayfield.
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local GENV = getgenv and getgenv() or _G
+
+if type(GENV.__thaiAutoUnload) == "function" then
+	pcall(GENV.__thaiAutoUnload)
+end
+
+local PLACE = game.PlaceId
+local WORDS_URL = "https://raw.githubusercontent.com/PyThaiNLP/pythainlp/dev/pythainlp/corpus/words_th.txt"
+local FREQ_URL = "https://raw.githubusercontent.com/hermitdave/FrequencyWords/master/content/2018/th/th_50k.txt"
+local RAYFIELD_URL = "https://raw.githubusercontent.com/SiriusSoftwareLtd/Rayfield/main/source.lua"
+
+local WORD_CACHE = "thai_auto_words_" .. PLACE .. ".txt"
+local FREQ_CACHE = "thai_auto_freq_" .. PLACE .. ".txt"
+local LEARN_CACHE = "thai_auto_learn_" .. PLACE .. ".txt"
+
+local Remotes = ReplicatedStorage:WaitForChild("Remotes", 30)
+if not Remotes then
+	error("Remotes folder missing")
+end
+
+local MatchEvent = Remotes:WaitForChild("Match", 30)
+local MatchInput = Remotes:WaitForChild("MatchInput", 30)
+local Request = Remotes:WaitForChild("Request", 10)
+
+if not MatchEvent or not MatchInput then
+	error("Match / MatchInput remote missing")
+end
+
+-- server config: SubmitsPerSecond = 4, LiveChecksPerSecond = 4.
+-- a burst of four checks in a second answers "busy" on everything after the
+-- first; 0.3s spacing ran a full round with zero busy and zero slow rejects.
+local SUBMIT_GAP = 0.28
+local CHECK_GAP = 0.28
+
+local Settings = {
+	auto = true,
+	verify = true,
+	learnedOnly = false,
+	debug = false,
+	interval = SUBMIT_GAP,
+	maxLength = 14,
+	maxPerRound = 0,
+}
+
+do
+	local override = type(GENV.__thaiAutoConfig) == "table" and GENV.__thaiAutoConfig or nil
+	if override then
+		for key, value in pairs(override) do
+			if Settings[key] ~= nil and type(value) == type(Settings[key]) then
+				Settings[key] = value
+			end
+		end
+		Settings.interval = math.clamp(Settings.interval, 0.25, 5)
+		Settings.maxLength = math.clamp(Settings.maxLength, 2, 24)
+		Settings.maxPerRound = math.clamp(Settings.maxPerRound, 0, 200)
+	end
+end
+
+if not Request then
+	-- no probe endpoint, fall back to blind submissions
+	Settings.verify = false
+end
+
+local ReasonText = {
+	missing = "missing letters",
+	used = "already used",
+	short = "too short",
+	unknown = "not in dictionary",
+	notnoun = "not a noun",
+	filtered = "filtered",
+	slow = "too fast",
+	notthai = "not thai",
+	toolong = "too long",
+	stunned = "stunned",
+	stun = "stunned",
+	busy = "check busy",
+	closed = "round closed",
+	empty = "empty word",
+	rejected = "rejected",
+}
+
+local ReasonBans = {
+	missing = true,
+	short = true,
+	unknown = true,
+	notnoun = true,
+	filtered = true,
+	notthai = true,
+	toolong = true,
+}
+
+local function reasonAcceptsRetry(reason)
+	return reason == "slow" or reason == "stunned" or reason == "stun" or reason == "busy"
+end
+
+local words = {}
+local wordSet = {}
+local lengths = {}
+local dict = {}
+local rank = {}
+local rankedCount = 0
+local index = {}
+local accepted = {}
+local banned = {}
+local matchUsed = {}
+
+local round = nil
+local lastSummary = "no round finished yet"
+local running = true
+local connections = {}
+local loadingWords = false
+local loadingFreq = false
+local status = "starting up"
+local statusKind = "idle"
+local log = {}
+local stats = {
+	sent = 0,
+	hits = 0,
+	misses = 0,
+	checked = 0,
+	verified = 0,
+	roundSent = 0,
+}
+
+local pacing = { backoff = 1, streak = 0 }
+local checkBackoff = 1
+local nextSendAt = 0
+local nextCheckAt = 0
+local inFlight = 0
+
+local ui = {
+	ready = false,
+	refresh = function() end,
+	notify = function() end,
+	destroy = function() end,
+}
+
+local buildQueue
+
+local function say(fmt, ...)
+	print("[auto] " .. string.format(fmt, ...))
+end
+
+local function now()
+	return workspace:GetServerTimeNow()
+end
+
+local function gap()
+	return math.clamp(Settings.interval * pacing.backoff, 0.25, 4)
+end
+
+local function checkGap()
+	return math.clamp(CHECK_GAP * checkBackoff * (0.5 + pacing.backoff * 0.5), 0.26, 3)
+end
+
+local function countKeys(tbl)
+	local n = 0
+	for _ in pairs(tbl) do
+		n = n + 1
+	end
+	return n
+end
+
+local function thaiOnly(word)
+	if type(word) ~= "string" or word == "" then
+		return false
+	end
+	for _, code in utf8.codes(word) do
+		local letter = (code >= 0x0E01 and code <= 0x0E3A) or (code >= 0x0E40 and code <= 0x0E4E)
+		if not letter then
+			return false
+		end
+	end
+	return true
+end
+
+local seenChars = {}
+
+local function addWord(word)
+	word = tostring(word or "")
+	if word == "" or wordSet[word] or not thaiOnly(word) then
+		return false
+	end
+	local len = utf8.len(word)
+	if not len or len < 2 or len > 24 then
+		return false
+	end
+	wordSet[word] = true
+	words[#words + 1] = word
+	lengths[word] = len
+
+	table.clear(seenChars)
+	for _, code in utf8.codes(word) do
+		local char = utf8.char(code)
+		if not seenChars[char] then
+			seenChars[char] = true
+			local bucket = index[char]
+			if not bucket then
+				bucket = {}
+				index[char] = bucket
+			end
+			bucket[#bucket + 1] = word
+		end
+	end
+	return true
+end
+
+local function readCache(file)
+	if type(isfile) ~= "function" or type(readfile) ~= "function" then
+		return nil
+	end
+	local ok, data = pcall(function()
+		if isfile(file) then
+			return readfile(file)
+		end
+	end)
+	if not ok or type(data) ~= "string" or data == "" then
+		return nil
+	end
+	return (string.gsub(data, "^\239\187\191", ""))
+end
+
+local function writeCache(file, data)
+	if type(writefile) ~= "function" then
+		return
+	end
+	local ok, err = pcall(writefile, file, data)
+	if not ok then
+		say("cache write failed (%s): %s", file, tostring(err))
+	end
+end
+
+local function loadWords()
+	local data = readCache(WORD_CACHE)
+	if not data then
+		return 0
+	end
+	local added = 0
+	for line in string.gmatch(data, "[^\r\n]+") do
+		if thaiOnly(line) then
+			dict[line] = true
+			if addWord(line) then
+				added = added + 1
+			end
+		end
+	end
+	return added
+end
+
+local function saveWords()
+	local lines = table.create(#words)
+	for i = 1, #words do
+		lines[i] = words[i]
+	end
+	writeCache(WORD_CACHE, table.concat(lines, "\n"))
+end
+
+local function ingestFreq(body)
+	local slot = 0
+	for line in string.gmatch(body, "[^\r\n]+") do
+		local word, count = string.match(line, "^(%S+)%s+(%d+)$")
+		if word and count then
+			slot = slot + 1
+			if thaiOnly(word) then
+				addWord(word)
+				if not rank[word] then
+					rank[word] = slot
+					rankedCount = rankedCount + 1
+				end
+			end
+		end
+	end
+	return slot
+end
+
+local function loadFreq()
+	local data = readCache(FREQ_CACHE)
+	if not data then
+		return 0
+	end
+	local added = 0
+	for line in string.gmatch(data, "[^\r\n]+") do
+		local word, priority = string.match(line, "^(%S+)%s+(%d+)$")
+		if word and priority and thaiOnly(word) then
+			addWord(word)
+			if not rank[word] then
+				rank[word] = tonumber(priority)
+				rankedCount = rankedCount + 1
+				added = added + 1
+			end
+		end
+	end
+	return added
+end
+
+local function saveFreq()
+	local ordered = {}
+	for word, priority in pairs(rank) do
+		if wordSet[word] then
+			ordered[#ordered + 1] = { word = word, priority = priority }
+		end
+	end
+	table.sort(ordered, function(a, b)
+		return a.priority < b.priority
+	end)
+	local lines = table.create(#ordered)
+	for i = 1, #ordered do
+		lines[i] = ordered[i].word .. " " .. tostring(ordered[i].priority)
+	end
+	writeCache(FREQ_CACHE, table.concat(lines, "\n"))
+end
+
+local function fetchWords()
+	if loadingWords then
+		return
+	end
+	loadingWords = true
+	local ok, body = pcall(function()
+		return game:HttpGet(WORDS_URL, true)
+	end)
+	loadingWords = false
+	if not ok or type(body) ~= "string" then
+		say("wordlist fetch failed: %s", tostring(body))
+		return
+	end
+	local before = #words
+	for line in string.gmatch(body, "[^\r\n]+") do
+		if thaiOnly(line) then
+			dict[line] = true
+			addWord(line)
+		end
+	end
+	say("wordlist: %d words (+%d new)", #words, #words - before)
+	saveWords()
+	if round then
+		buildQueue()
+	end
+end
+
+local function fetchFreq()
+	if loadingFreq then
+		return
+	end
+	loadingFreq = true
+	local ok, body = pcall(function()
+		return game:HttpGet(FREQ_URL, true)
+	end)
+	loadingFreq = false
+	if not ok or type(body) ~= "string" then
+		say("frequency fetch failed: %s", tostring(body))
+		return
+	end
+	local slot = ingestFreq(body)
+	say("frequency: %d ranked words", slot)
+	if slot > 0 then
+		saveFreq()
+		saveWords()
+	end
+	if round then
+		buildQueue()
+	end
+end
+
+local function loadLearn()
+	local data = readCache(LEARN_CACHE)
+	if not data then
+		return
+	end
+	for line in string.gmatch(data, "[^\r\n]+") do
+		local flag, word = string.match(line, "^(%a)\t(.+)$")
+		if flag == "g" and word then
+			accepted[word] = true
+			addWord(word)
+		elseif flag == "b" and word then
+			banned[word] = true
+		end
+	end
+	say("learned: %d accepted, %d banned", countKeys(accepted), countKeys(banned))
+end
+
+local function saveLearn()
+	local lines = {}
+	for word in pairs(accepted) do
+		lines[#lines + 1] = "g\t" .. word
+	end
+	for word in pairs(banned) do
+		lines[#lines + 1] = "b\t" .. word
+	end
+	writeCache(LEARN_CACHE, table.concat(lines, "\n"))
+end
+
+local function markAccepted(word)
+	if type(word) ~= "string" or word == "" then
+		return
+	end
+	accepted[word] = true
+	banned[word] = nil
+	addWord(word)
+end
+
+local function markBanned(word)
+	if type(word) ~= "string" or word == "" or accepted[word] then
+		return
+	end
+	banned[word] = true
+end
+
+local function matchesTiles(word)
+	local tokens = round.tokens
+	for i = 1, #tokens do
+		if not string.find(word, tokens[i], 1, true) then
+			return false
+		end
+	end
+	local counts = round.counts
+	if counts then
+		for token, amount in pairs(counts) do
+			local seen, pos = 0, 1
+			while true do
+				local at = string.find(word, token, pos, true)
+				if not at then
+					break
+				end
+				seen = seen + 1
+				pos = at + #token
+			end
+			if seen < amount then
+				return false
+			end
+		end
+	end
+	return true
+end
+
+local function poolFor(tokens)
+	local best = nil
+	for i = 1, #tokens do
+		local token = tokens[i]
+		if utf8.len(token) ~= 1 then
+			return words
+		end
+		local bucket = index[token]
+		if not bucket then
+			return {}
+		end
+		if not best or #bucket < #best then
+			best = bucket
+		end
+	end
+	return best or words
+end
+
+-- accepted words are guaranteed, put the longest ones first (more points).
+-- then dictionary nouns over raw frequency-list entries, then by how common the
+-- word is in real Thai text, then longer first.
+local function queueOrder(a, b)
+	local ga = accepted[a] and 0 or 1
+	local gb = accepted[b] and 0 or 1
+	if ga ~= gb then
+		return ga < gb
+	end
+	if ga == 0 then
+		local la = lengths[a] or 0
+		local lb = lengths[b] or 0
+		if la ~= lb then
+			return la > lb
+		end
+		return a < b
+	end
+	local da = dict[a] and 0 or 1
+	local db = dict[b] and 0 or 1
+	if da ~= db then
+		return da < db
+	end
+	local ra = rank[a] or 1e9
+	local rb = rank[b] or 1e9
+	if ra ~= rb then
+		return ra < rb
+	end
+	local la = lengths[a] or 0
+	local lb = lengths[b] or 0
+	if la ~= lb then
+		return la > lb
+	end
+	return a < b
+end
+
+buildQueue = function()
+	if not round then
+		status = "waiting for a round"
+		statusKind = "idle"
+		return
+	end
+	local list = {}
+	local used = round.used
+	local maxLen = Settings.maxLength
+	local pool = round.pool
+	for i = 1, #pool do
+		local word = pool[i]
+		if not used[word] and not matchUsed[word] and not banned[word]
+			and (lengths[word] or 0) <= maxLen
+			and (not Settings.learnedOnly or accepted[word]) and matchesTiles(word) then
+			list[#list + 1] = word
+		end
+	end
+	table.sort(list, queueOrder)
+	round.queue = list
+	round.checkPos = 1
+	round.sendPos = 1
+	-- round.ready / checked / readySet survive a rebuild: words already verified
+	-- or already probed stay that way for the rest of the round.
+	status = string.format("round %s · %s · %d candidates", tostring(round.n), table.concat(round.tokens, " "), #list)
+	statusKind = "idle"
+end
+
+local function roundText()
+	if not round then
+		return "waiting for a round"
+	end
+	local head = "round " .. tostring(round.n)
+	if round.rounds then
+		head = head .. "/" .. tostring(round.rounds)
+	end
+	head = head .. " · tiles " .. table.concat(round.tokens, " ")
+	local togo = round.startsAt - now()
+	if togo > 0.05 then
+		return head .. string.format(" · starts in %.1fs", togo)
+	end
+	local left = #round.queue - round.sendPos + 1
+	return head .. string.format(" · %.0fs left · %d queued · %d ready", math.max(0, round.endsAt - now()), math.max(0, left), math.max(0, #round.ready - round.readyPos + 1))
+end
+
+local function recentText()
+	if #log == 0 then
+		return "nothing yet"
+	end
+	return table.concat(log, "\n")
+end
+
+local function setupUI()
+	local ok, body = pcall(function()
+		return game:HttpGet(RAYFIELD_URL, true)
+	end)
+	if not ok or type(body) ~= "string" then
+		say("ui fetch failed, running headless")
+		return
+	end
+	local chunk = loadstring(body, "rayfield")
+	if not chunk then
+		say("ui compile failed, running headless")
+		return
+	end
+	local loaded, lib = pcall(chunk)
+	if not loaded or type(lib) ~= "table" then
+		say("ui load failed: %s", tostring(lib))
+		return
+	end
+
+	local built, window = pcall(function()
+		return lib:CreateWindow({
+			Name = "thai auto answer",
+			LoadingTitle = "thai auto answer",
+			LoadingSubtitle = "place " .. PLACE,
+			ConfigurationSaving = { Enabled = false, FileName = "thai_auto_" .. PLACE },
+			KeySystem = false,
+			DisableBuildWarnings = true,
+			ToggleUIKeybind = Enum.KeyCode.RightControl,
+		})
+	end)
+	if not built or type(window) ~= "table" then
+		say("ui window failed: %s", tostring(window))
+		return
+	end
+
+	local mainTab = window:CreateTab("Answer", nil)
+	local logTab = window:CreateTab("Log", nil)
+
+	mainTab:CreateSection("Round")
+
+	local statusBlock = mainTab:CreateParagraph({ Title = "Status", Content = status })
+	local roundBlock = mainTab:CreateParagraph({ Title = "Round", Content = roundText() })
+	local statsBlock = mainTab:CreateParagraph({
+		Title = "Stats",
+		Content = string.format("sent 0 · accepted 0 · rejected 0 · pool %d", #words),
+	})
+
+	mainTab:CreateSection("Controls")
+
+	mainTab:CreateToggle({
+		Name = "Auto answer",
+		CurrentValue = Settings.auto,
+		Flag = "auto",
+		Callback = function(value)
+			Settings.auto = value == true
+		end,
+	})
+
+	mainTab:CreateToggle({
+		Name = "Verify words first (no wasted sends)",
+		CurrentValue = Settings.verify,
+		Flag = "verify",
+		Callback = function(value)
+			Settings.verify = value == true
+			buildQueue()
+		end,
+	})
+
+	mainTab:CreateToggle({
+		Name = "Only words seen accepted",
+		CurrentValue = Settings.learnedOnly,
+		Flag = "learned",
+		Callback = function(value)
+			Settings.learnedOnly = value == true
+			buildQueue()
+		end,
+	})
+
+	mainTab:CreateSlider({
+		Name = "Gap between words",
+		Range = { 250, 2000 },
+		Increment = 5,
+		Suffix = "ms",
+		CurrentValue = math.floor(Settings.interval * 1000 + 0.5),
+		Flag = "gap",
+		Callback = function(value)
+			Settings.interval = value / 1000
+			pacing.backoff = 1
+		end,
+	})
+
+	mainTab:CreateSlider({
+		Name = "Words per round (0 = server limit)",
+		Range = { 0, 160 },
+		Increment = 1,
+		CurrentValue = Settings.maxPerRound,
+		Flag = "perRound",
+		Callback = function(value)
+			Settings.maxPerRound = value
+		end,
+	})
+
+	mainTab:CreateSlider({
+		Name = "Longest word",
+		Range = { 2, 24 },
+		Increment = 1,
+		CurrentValue = Settings.maxLength,
+		Flag = "maxLength",
+		Callback = function(value)
+			Settings.maxLength = value
+			buildQueue()
+		end,
+	})
+
+	mainTab:CreateButton({
+		Name = "Rescan round",
+		Callback = function()
+			buildQueue()
+		end,
+	})
+
+	mainTab:CreateButton({
+		Name = "Reload wordlist",
+		Callback = function()
+			status = "refreshing wordlist"
+			statusKind = "idle"
+			task.spawn(fetchWords)
+			task.spawn(fetchFreq)
+		end,
+	})
+
+	mainTab:CreateButton({
+		Name = "Forget learned words",
+		Callback = function()
+			accepted = {}
+			banned = {}
+			table.clear(log)
+			saveLearn()
+			buildQueue()
+		end,
+	})
+
+	logTab:CreateSection("Accepted")
+	local recentBlock = logTab:CreateParagraph({ Title = "Recent", Content = recentText() })
+
+	ui.ready = true
+
+	ui.refresh = function()
+		if not ui.ready then
+			return
+		end
+		pcall(function()
+			statusBlock:Set({ Title = "Status", Content = status })
+			roundBlock:Set({ Title = "Round", Content = roundText() })
+			statsBlock:Set({
+				Title = "Stats",
+				Content = string.format(
+					"sent %d · accepted %d · rejected %d · checks %d · verified sends %d%s\npool %d · ranked %d · learned %d",
+					stats.sent, stats.hits, stats.misses, stats.checked, stats.verified,
+					round and string.format("\nround %s · known %s / %s possible · %d candidates · %d ready",
+						tostring(round.n), tostring(round.known or "?"), tostring(round.possible or "?"),
+						#round.queue, math.max(0, #round.ready - round.readyPos + 1)) or "",
+					#words, rankedCount, countKeys(accepted)
+				),
+			})
+			recentBlock:Set({ Title = "Recent", Content = recentText() })
+		end)
+	end
+
+	local lastNote = 0
+	ui.notify = function(title, content)
+		if os.clock() - lastNote < 1.2 then
+			return
+		end
+		lastNote = os.clock()
+		pcall(function()
+			lib:Notify({ Title = title, Content = content, Duration = 3 })
+		end)
+	end
+
+	ui.destroy = function()
+		ui.ready = false
+		pcall(function()
+			lib:Destroy()
+		end)
+	end
+
+	GENV.__thaiAutoDestroyUI = ui.destroy
+	ui.refresh()
+	say("ui ready")
+end
+
+local function pushLog(word, points)
+	local line = points and string.format("%s (+%s)", word, tostring(points)) or word
+	table.insert(log, 1, line)
+	if #log > 8 then
+		log[#log] = nil
+	end
+end
+
+local function startRound(msg)
+	local letters = msg.letters
+	if type(letters) ~= "table" or #letters == 0 then
+		return
+	end
+	local startedAt = tonumber(msg.startsAt) or now()
+	if round and round.n == msg.n and math.abs(round.startsAt - startedAt) < 2 then
+		return
+	end
+	local tokens = table.create(#letters)
+	local counts
+	local seen = {}
+	for i = 1, #letters do
+		local token = tostring(letters[i])
+		tokens[i] = token
+		local amount = (seen[token] or 0) + 1
+		seen[token] = amount
+		if amount > 1 then
+			counts = counts or {}
+			counts[token] = amount
+		end
+	end
+	round = {
+		n = msg.n,
+		rounds = msg.rounds,
+		tokens = tokens,
+		counts = counts,
+		startsAt = startedAt,
+		endsAt = tonumber(msg.endsAt) or (startedAt + 30),
+		possible = tonumber(msg.possible),
+		known = tonumber(msg.known),
+		pool = {},
+		used = {},
+		sent = {},
+		sentAt = {},
+		retry = {},
+		checked = {},
+		ready = {},
+		readyPos = 1,
+		readySet = {},
+		checkPos = 1,
+		sendPos = 1,
+		sentCount = 0,
+		hits = 0,
+		misses = 0,
+		slow = 0,
+		busy = 0,
+		checkOk = 0,
+	}
+	round.pool = poolFor(tokens)
+
+	stats.roundSent = 0
+	nextCheckAt = 0
+	checkBackoff = 1
+	pacing.streak = 0
+	local began = os.clock()
+	buildQueue()
+
+	-- msg.example is a word the server already considers valid for these tiles,
+	-- so queue it ahead of everything the check probe has to prove first.
+	local example = msg.example
+	if type(example) == "string" and thaiOnly(example) and not matchUsed[example] and utf8.len(example) >= 2 then
+		round.example = example
+		markAccepted(example)
+		table.insert(round.ready, 1, { word = example, points = 0, example = true })
+	end
+
+	say("round %s · %s · %.2fs to start · %.1fs long · %d candidates (%d pool, %s possible, %dms)",
+		tostring(round.n), table.concat(tokens, " "), startedAt - now(), round.endsAt - round.startsAt, #round.queue, #round.pool,
+		tostring(round.possible or "?"), math.floor((os.clock() - began) * 1000))
+	ui.notify("round " .. tostring(round.n), table.concat(tokens, " ") .. (round.possible and (" · " .. round.possible .. " words") or ""))
+	ui.refresh()
+end
+
+local function endRound(reason)
+	if not round then
+		return
+	end
+	local done = round
+	round = nil
+	inFlight = 0
+	local ran = math.max(0, now() - done.startsAt)
+	lastSummary = string.format("round %s after %.1fs · sent %d · hits %d · misses %d · slow %d · checks %d ok %d busy %d",
+		tostring(done.n), ran, done.sentCount, done.hits, done.misses, done.slow, done.checkedCount or 0, done.checkOk or 0, done.busy or 0)
+	status = string.format("round %s done · %d sent · %d accepted · %d rejected", tostring(done.n), done.sentCount, done.hits, done.misses)
+	statusKind = done.hits > 0 and "ok" or "idle"
+	say("round %s over (%s) after %.1fs · sent %d · hits %d · misses %d · slow %d · checks %d ok %d busy %d",
+		tostring(done.n), reason, ran, done.sentCount, done.hits, done.misses, done.slow, done.checkedCount or 0, done.checkOk or 0, done.busy or 0)
+	saveLearn()
+	ui.refresh()
+end
+
+local function onFound(msg)
+	local word = msg.word
+	if type(word) ~= "string" or word == "" then
+		return
+	end
+	local mine = round ~= nil and round.sent[word] == true
+	if mine then
+		inFlight = math.max(0, inFlight - 1)
+		round.hits = round.hits + 1
+		pacing.streak = pacing.streak + 1
+		if pacing.streak >= 2 and pacing.backoff > 1 then
+			pacing.backoff = math.max(1, pacing.backoff - 0.2)
+		end
+	end
+	if round then
+		round.used[word] = true
+		round.readySet[word] = nil
+	end
+	matchUsed[word] = true
+	markAccepted(word)
+	if mine then
+		stats.hits = stats.hits + 1
+		pushLog(word, msg.points)
+		status = "accepted " .. word
+		statusKind = "ok"
+		if Settings.debug then
+			say("found %s (tier %s, %s pts)", word, tostring(msg.tier), tostring(msg.points))
+		end
+		ui.notify("accepted", word .. (msg.points and (" · " .. tostring(msg.points) .. " pts") or ""))
+	end
+	ui.refresh()
+end
+
+local function onReject(msg)
+	local word = tostring(msg.word or "")
+	local reason = tostring(msg.reason or "")
+	if word == "" or not round then
+		return
+	end
+	local sentAt = round.sentAt[word]
+	if not sentAt or os.clock() - sentAt > 8 then
+		return
+	end
+	if round.sent[word] then
+		inFlight = math.max(0, inFlight - 1)
+		round.sent[word] = nil
+	end
+	round.misses = round.misses + 1
+	stats.misses = stats.misses + 1
+
+	if ReasonBans[reason] then
+		markBanned(word)
+		round.used[word] = true
+	elseif reason == "used" then
+		round.used[word] = true
+		matchUsed[word] = true
+	elseif reasonAcceptsRetry(reason) then
+		round.slow = round.slow + 1
+		pacing.streak = 0
+		pacing.backoff = math.min(4, pacing.backoff + 0.4)
+		nextSendAt = os.clock() + 0.25 + pacing.backoff * 0.25
+		nextCheckAt = math.max(nextCheckAt, os.clock() + pacing.backoff * 0.25)
+		local tries = (round.retry[word] or 0) + 1
+		round.retry[word] = tries
+		if tries <= 2 then
+			round.used[word] = nil
+			table.insert(round.queue, round.sendPos, word)
+		else
+			round.used[word] = true
+		end
+	else
+		round.used[word] = true
+	end
+
+	status = string.format("%s → %s", word, ReasonText[reason] or reason)
+	statusKind = "bad"
+	if Settings.debug then
+		say("reject %s (%s)", word, reason)
+	end
+	ui.refresh()
+end
+
+local function absorbRoundEnd(msg)
+	local learned = 0
+	local function take(word)
+		if type(word) == "string" and thaiOnly(word) and not accepted[word] then
+			markAccepted(word)
+			learned = learned + 1
+		end
+	end
+	if type(msg.missed) == "table" then
+		for _, word in ipairs(msg.missed) do
+			take(word)
+		end
+	end
+	if type(msg.results) == "table" then
+		for _, seat in ipairs(msg.results) do
+			if type(seat) == "table" and type(seat.words) == "table" then
+				for _, entry in ipairs(seat.words) do
+					if type(entry) == "table" then
+						take(entry.w)
+					else
+						take(entry)
+					end
+				end
+			end
+		end
+	end
+	if learned > 0 then
+		say("roundEnd revealed %d valid words", learned)
+	end
+end
+
+GENV.__thaiAutoStats = function()
+	local snapshot = {
+		sent = stats.sent,
+		hits = stats.hits,
+		misses = stats.misses,
+		checked = stats.checked,
+		verified = stats.verified,
+		words = #words,
+		ranked = rankedCount,
+		accepted = countKeys(accepted),
+		banned = countKeys(banned),
+		verify = Settings.verify,
+		gap = gap(),
+		backoff = pacing.backoff,
+		last = lastSummary,
+	}
+	if round then
+		snapshot.round = {
+			n = round.n,
+			elapsed = now() - round.startsAt,
+			candidates = #round.queue,
+			sent = round.sentCount,
+			hits = round.hits,
+			misses = round.misses,
+			slow = round.slow,
+			busy = round.busy,
+			checkOk = round.checkOk,
+			checked = round.checkedCount or 0,
+			ready = math.max(0, #round.ready - round.readyPos + 1),
+			checkPos = round.checkPos,
+			sendPos = round.sendPos,
+		}
+	end
+	return snapshot
+end
+
+connections[#connections + 1] = MatchEvent.OnClientEvent:Connect(function(msg)
+	if not running or typeof(msg) ~= "table" then
+		return
+	end
+	local kind = msg.t
+	if kind == "round" then
+		if msg.n == 1 then
+			table.clear(matchUsed)
+		end
+		startRound(msg)
+	elseif kind == "found" then
+		onFound(msg)
+	elseif kind == "reject" then
+		onReject(msg)
+	elseif kind == "roundEnd" then
+		absorbRoundEnd(msg)
+		endRound("roundEnd")
+	elseif kind == "start" then
+		if round then
+			endRound("new match")
+		end
+		table.clear(matchUsed)
+		status = "match starting"
+		statusKind = "idle"
+		ui.refresh()
+	elseif kind == "reveal" or kind == "revealUsed" then
+		if type(msg.words) == "table" then
+			for _, word in ipairs(msg.words) do
+				markAccepted(word)
+			end
+		end
+	elseif kind == "podium" then
+		endRound("podium")
+	elseif kind == "abort" then
+		endRound("abort")
+	end
+end)
+
+local function takeReady()
+	local r = round
+	if not r then
+		return nil
+	end
+	while r.readyPos <= #r.ready do
+		local entry = r.ready[r.readyPos]
+		r.readyPos = r.readyPos + 1
+		if entry and not r.used[entry.word] and not r.sent[entry.word] then
+			r.readySet[entry.word] = nil
+			return entry
+		end
+	end
+	return nil
+end
+
+local function nextBlind()
+	local r = round
+	local list = r.queue
+	-- leave the front of the list to the probe so the same word is not checked
+	-- and submitted at once; checks run ~1 per 0.3s, sends ~1 per 0.3s, so keep
+	-- a small lead and fall back to the plain cursor when the list is short.
+	if Settings.verify and Request and not r.checkClosed then
+		local floor = math.min(r.checkPos + 24, #list)
+		if r.sendPos < floor then
+			r.sendPos = floor
+		end
+	end
+	while r.sendPos <= #list do
+		local word = list[r.sendPos]
+		r.sendPos = r.sendPos + 1
+		if not r.used[word] and not r.sent[word] and not r.readySet[word] and not r.checked[word] then
+			return word
+		end
+	end
+	return nil
+end
+
+local function sendWord(word, points, verified)
+	local r = round
+	local clock = os.clock()
+	r.sent[word] = true
+	r.sentAt[word] = clock
+	r.sentCount = r.sentCount + 1
+	stats.sent = stats.sent + 1
+	stats.roundSent = stats.roundSent + 1
+	if verified then
+		stats.verified = stats.verified + 1
+	end
+	inFlight = inFlight + 1
+	nextSendAt = clock + gap() + math.random() * 0.04
+	if Settings.debug then
+		say("send %s%s", word, verified and (" (+" .. tostring(points) .. ")") or "")
+	end
+	MatchInput:FireServer({ t = "word", text = word })
+end
+
+task.spawn(function()
+	local saveAt = os.clock()
+	while running do
+		task.wait(0.04)
+		if os.clock() - saveAt > 15 then
+			saveLearn()
+			saveAt = os.clock()
+		end
+		local current = round
+		if not current then
+			continue
+		end
+		local clock = os.clock()
+		local serverNow = now()
+		if serverNow > current.endsAt + 1.5 then
+			endRound("timeout")
+			continue
+		end
+		if not Settings.auto or serverNow < current.startsAt or serverNow > current.endsAt - 0.2 then
+			continue
+		end
+		-- pacing alone keeps us under the submit limit; a missing reply must never
+		-- stall the loop, so inFlight is bookkeeping only here
+		if clock < nextSendAt then
+			continue
+		end
+		if Settings.maxPerRound > 0 and current.sentCount >= Settings.maxPerRound then
+			continue
+		end
+		local entry = takeReady()
+		if entry then
+			sendWord(entry.word, entry.points, true)
+			continue
+		end
+		local word = nextBlind()
+		if not word then
+			if statusKind ~= "idle" then
+				status = "no candidates left"
+				statusKind = "idle"
+				ui.refresh()
+			end
+			continue
+		end
+		sendWord(word, 0, false)
+	end
+end)
+
+-- dictionary / points probe: Remotes.Request("check", word) during a round answers
+--   { state = "ok", len, mult, points, tier }   valid for the current tiles
+--   { state = "missing", missing = {...} }      tiles not satisfied
+--   { state = "unknown" | "notnoun" | "notthai" | "used" | "busy" }
+-- outside a round it only tests the dictionary (ok / notnoun / unknown).
+local function checkStep()
+	local r = round
+	if not r or not running or not Settings.verify or not Request or r.checkClosed then
+		return false
+	end
+	local serverNow = now()
+	-- before the round goes live the probe answers with nothing at all, so it
+	-- only starts once the server can score the word
+	if serverNow < r.startsAt + 0.05 or serverNow > r.endsAt - 0.4 then
+		return false
+	end
+	local clock = os.clock()
+	if clock < nextCheckAt then
+		return false
+	end
+	local list = r.queue
+	while r.checkPos <= #list do
+		local word = list[r.checkPos]
+		if word and not r.used[word] and not r.sent[word] and not r.checked[word] and not r.readySet[word] then
+			break
+		end
+		r.checkPos = r.checkPos + 1
+	end
+	local word = list[r.checkPos]
+	if not word then
+		return false
+	end
+
+	nextCheckAt = clock + checkGap()
+	local ok, reply = pcall(function()
+		return Request:InvokeServer("check", word)
+	end)
+	stats.checked = stats.checked + 1
+	r.checkedCount = (r.checkedCount or 0) + 1
+	if not ok then
+		if Settings.debug then
+			say("check failed: %s", tostring(reply))
+		end
+		Settings.verify = false
+		status = "server check unavailable, sending raw"
+		statusKind = "idle"
+		ui.refresh()
+		return true
+	end
+
+	local state = type(reply) == "table" and tostring(reply.state or "") or ""
+	if state == "busy" then
+		-- rate limited, not a verdict: leave the cursor alone and come back
+		r.emptyChecks = 0
+		r.busy = r.busy + 1
+		checkBackoff = math.min(2, checkBackoff + 0.1)
+		nextCheckAt = os.clock() + 0.25 + checkBackoff * 0.2
+		return true
+	end
+	if state ~= "" and state ~= "empty" then
+		-- any real verdict proves the probe is alive again
+		r.emptyChecks = 0
+	end
+
+	r.checked[word] = true
+	r.checkPos = r.checkPos + 1
+
+	if state == "ok" or state == "rare" then
+		local entry = {
+			word = word,
+			points = tonumber(reply.points) or 0,
+			tier = tonumber(reply.tier),
+			len = tonumber(reply.len),
+		}
+		r.readySet[word] = true
+		r.checkOk = r.checkOk + 1
+		-- highest scoring first: the probe already priced the word
+		local at = #r.ready + 1
+		for i = r.readyPos, #r.ready do
+			if (r.ready[i].points or 0) < entry.points then
+				at = i
+				break
+			end
+		end
+		table.insert(r.ready, at, entry)
+		checkBackoff = math.max(1, checkBackoff - 0.05)
+		if Settings.debug then
+			say("check %s ok (+%d, tier %s)", word, entry.points, tostring(entry.tier))
+		end
+	elseif state == "used" then
+		r.used[word] = true
+		matchUsed[word] = true
+	elseif state == "closed" then
+		r.checkClosed = true
+	elseif state == "" or state == "empty" then
+		-- one dropped reply is not a protocol change; only give up on the probe
+		-- after a few in a row so a hiccup cannot turn the round into blind spam
+		r.emptyChecks = (r.emptyChecks or 0) + 1
+		if r.emptyChecks >= 3 then
+			Settings.verify = false
+			status = "check probe went quiet, sending raw"
+			statusKind = "idle"
+			ui.refresh()
+		end
+	elseif state == "rejected" then
+		local reason = tostring(reply.reason or "rejected")
+		if ReasonBans[reason] then
+			markBanned(word)
+			r.used[word] = true
+		end
+	elseif state == "missing" then
+		-- tile verdict only, never a dictionary verdict: skip it this round but
+		-- do not poison the word for later rounds
+		r.used[word] = true
+		if Settings.debug then
+			say("check %s -> missing tiles", word)
+		end
+	elseif ReasonBans[state] then
+		markBanned(word)
+		r.used[word] = true
+		if Settings.debug then
+			say("check %s -> %s", word, state)
+		end
+	else
+		-- unknown verdict, let the word go out with the blind batch
+		if Settings.debug then
+			say("check %s -> %s", word, state)
+		end
+	end
+	return true
+end
+task.spawn(function()
+	while running do
+		local did = false
+		local ok, err = pcall(function()
+			did = checkStep()
+		end)
+		if not ok then
+			if Settings.debug then
+				say("check worker: %s", tostring(err))
+			end
+			did = false
+		end
+		if not did then
+			task.wait(0.05)
+		end
+	end
+end)
+
+task.spawn(function()
+	while running do
+		task.wait(0.3)
+		ui.refresh()
+	end
+end)
+
+task.spawn(setupUI)
+
+loadLearn()
+local cached = loadWords()
+local ranked = loadFreq()
+say("cache: %d words, %d ranked · gap %.2fs · verify %s", cached, ranked, gap(), tostring(Settings.verify))
+
+task.spawn(function()
+	-- the caches are rewritten in full when refreshed, so only pay for them on a
+	-- cold start; the Reload wordlist button covers manual refreshes
+	if cached < 500 then
+		fetchWords()
+	end
+	if ranked < 500 then
+		fetchFreq()
+	end
+end)
+
+local function unload()
+	if not running then
+		return
+	end
+	running = false
+	for _, connection in ipairs(connections) do
+		pcall(function()
+			connection:Disconnect()
+		end)
+	end
+	table.clear(connections)
+	saveLearn()
+	pcall(ui.destroy)
+	GENV.__thaiAutoUnload = nil
+	GENV.__thaiAutoDestroyUI = nil
+	GENV.__thaiAutoStats = nil
+	say("unloaded")
+end
+
+GENV.__thaiAutoUnload = unload
